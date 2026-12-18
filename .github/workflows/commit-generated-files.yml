@@ -1,0 +1,83 @@
+name: commit-generated-files
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "generated/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: commit-generated-files
+  cancel-in-progress: false
+
+jobs:
+  authorize:
+    # The bot's own push re-triggers this workflow; skip those runs.
+    if: github.actor != format('{0}[bot]', vars.MERGE_BOT_SLUG)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check actor is on allowlist
+        env:
+          ALLOWED_USERS: ${{ vars.MERGE_BOT_ALLOWED_USERS }}
+          ACTOR: ${{ github.triggering_actor }}
+        run: |
+          normalize() { tr -d '[:space:]' <<<"$1" | tr '[:upper:]' '[:lower:]'; }
+          list="$(normalize "${ALLOWED_USERS:-}")"
+          actor="$(normalize "${ACTOR:-}")"
+          if [[ -z "$list" ]]; then
+            echo "::error::MERGE_BOT_ALLOWED_USERS is empty; nobody is allowed"
+            exit 1
+          fi
+          if [[ -z "$actor" || ",$list," != *",$actor,"* ]]; then
+            echo "::error::'${ACTOR:-}' is not on MERGE_BOT_ALLOWED_USERS"
+            exit 1
+          fi
+          echo "'$ACTOR' is allowed"
+
+  generate:
+    needs: authorize
+    runs-on: ubuntu-latest
+    # Holds the app key; its deployment branch rule limits it to main.
+    environment: merge-bot
+    steps:
+      - name: Get app token
+        id: app-token
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.MERGE_BOT_APP_ID }}
+          private-key: ${{ secrets.MERGE_BOT_PRIVATE_KEY }}
+
+      - uses: actions/checkout@v5
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+
+      - name: Generate files
+        run: |
+          mkdir -p generated
+          date -u +%Y-%m-%dT%H:%M:%SZ > generated/last-run.txt
+
+      - name: Get bot user id
+        id: bot
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+        run: echo "user-id=$(gh api "/users/${APP_SLUG}%5Bbot%5D" --jq .id)" >> "$GITHUB_OUTPUT"
+
+      - name: Commit and push to main
+        env:
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+          BOT_ID: ${{ steps.bot.outputs.user-id }}
+        run: |
+          git config user.name "${APP_SLUG}[bot]"
+          git config user.email "${BOT_ID}+${APP_SLUG}[bot]@users.noreply.github.com"
+          git add generated/
+          if git diff --cached --quiet; then
+            echo "No changes to commit"
+            exit 0
+          fi
+          git commit -m "chore: update generated files"
+          git push origin HEAD:main
