@@ -1,0 +1,92 @@
+name: merge-pr
+
+# pull_request_target runs the copy of this workflow on the base branch (main),
+# so a PR cannot edit away the allowlist check. This workflow must never check
+# out or run code from the PR.
+on:
+  pull_request_target:
+    types: [labeled]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: merge-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  authorize:
+    if: github.event.label.name == 'automerge'
+    runs-on: ubuntu-latest
+    outputs:
+      allowed: ${{ steps.check.outputs.allowed }}
+      reason: ${{ steps.check.outputs.reason }}
+    steps:
+      - name: Check labeler and PR author are on allowlist
+        id: check
+        env:
+          ALLOWED_USERS: ${{ vars.MERGE_BOT_ALLOWED_USERS }}
+          LABELER: ${{ github.event.sender.login }}
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+        run: |
+          normalize() { tr -d '[:space:]' <<<"$1" | tr '[:upper:]' '[:lower:]'; }
+          list="$(normalize "${ALLOWED_USERS:-}")"
+          denied=()
+          for who in "${LABELER:-}" "${AUTHOR:-}"; do
+            login="$(normalize "$who")"
+            if [[ -z "$list" || -z "$login" || ",$list," != *",$login,"* ]]; then
+              denied+=("@${who:-unknown}")
+            fi
+          done
+          if [[ ${#denied[@]} -eq 0 ]]; then
+            echo "allowed=true" >> "$GITHUB_OUTPUT"
+            echo "Labeler '$LABELER' and author '$AUTHOR' are allowed"
+          else
+            reason="not on the allowlist: $(printf '%s ' "${denied[@]}" | sort -u | xargs)"
+            echo "allowed=false" >> "$GITHUB_OUTPUT"
+            echo "reason=$reason" >> "$GITHUB_OUTPUT"
+            echo "::warning::automerge refused, $reason"
+          fi
+
+  merge:
+    needs: authorize
+    if: needs.authorize.outputs.allowed == 'true'
+    runs-on: ubuntu-latest
+    # Holds the app key; its deployment branch rule limits it to main.
+    environment: merge-bot
+    steps:
+      - name: Get app token
+        id: app-token
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.MERGE_BOT_APP_ID }}
+          private-key: ${{ secrets.MERGE_BOT_PRIVATE_KEY }}
+
+      - name: Merge PR as bot
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          # Refuse to merge if commits were pushed after the label was added.
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          gh pr merge "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" \
+            --squash --admin --match-head-commit "$HEAD_SHA"
+
+  refuse:
+    needs: authorize
+    if: needs.authorize.outputs.allowed == 'false'
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+      issues: write
+    steps:
+      - name: Remove label and explain
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REASON: ${{ needs.authorize.outputs.reason }}
+        run: |
+          gh pr edit "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --remove-label automerge
+          gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" \
+            --body "automerge refused, ${REASON}. Both the PR author and the person adding the label must be on MERGE_BOT_ALLOWED_USERS."
+          exit 1
