@@ -42,7 +42,7 @@ jobs:
             echo "allowed=true" >> "$GITHUB_OUTPUT"
             echo "Labeler '$LABELER' and author '$AUTHOR' are allowed"
           else
-            reason="not on the allowlist: $(printf '%s ' "${denied[@]}" | sort -u | xargs)"
+            reason="not on the allowlist: $(printf '%s\n' "${denied[@]}" | awk '!seen[tolower($0)]++' | paste -sd' ')"
             echo "allowed=false" >> "$GITHUB_OUTPUT"
             echo "reason=$reason" >> "$GITHUB_OUTPUT"
             echo "::warning::automerge refused, $reason"
